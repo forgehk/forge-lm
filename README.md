@@ -76,7 +76,7 @@ The tokenizer is held to the same standard. A fixture of awkward inputs (empty, 
 
 Loss is in nats per token. Uniform guessing over 512 tokens is ln 512 = 6.24, which is where it starts.
 
-Read the table honestly: validation loss bottoms out near step 1000 and training loss keeps falling. From there the model is memorizing its megabyte, not generalizing. The released file is the last step, not the best one. A larger corpus is the fix, not more steps. At the best point, 3.00 nats per token is 1.48 nats per byte, about where character-level models of this size land on the same text.
+Read the table honestly: validation loss bottoms out near step 1000 and training loss keeps falling. From there the model is memorizing its megabyte, not generalizing. The released file is the last step, not the best one. Training with `--keep best` exports the weights from the evaluation with the lowest validation loss instead (the step is recorded as `kept_step` in the loss log). A larger corpus is the fix, not more steps. At the best point, 3.00 nats per token is 1.48 nats per byte, about where character-level models of this size land on the same text.
 
 ## Use
 
@@ -96,6 +96,7 @@ pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -e ".[dev]"
 curl -O https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt
 python -m forgelm.train --data input.txt --out runs/shakespeare --steps 2500
+python -m forgelm.train --data input.txt --out runs/best --steps 2500 --keep best
 python -m forgelm.generate runs/shakespeare/model.flm --prompt "ROMEO:"
 ```
 
@@ -104,7 +105,7 @@ python -m forgelm.generate runs/shakespeare/model.flm --prompt "ROMEO:"
 ## Tests
 
 ```bash
-pytest -q                        # 45 tests: tokenizer, model, trainer, file format, the released model
+pytest -q                        # 50 tests: tokenizer, model, trainer, file format, the released model
 cd engine && cargo test --release    # 22 tests: arithmetic, tokenizer, parity with PyTorch, damaged files
 ```
 
@@ -113,6 +114,7 @@ Some of what they check:
 - A later token cannot change an earlier prediction (causality).
 - Rotary embeddings preserve length and depend only on relative position, in both languages.
 - Training drives the loss below 0.3 on text small enough to memorize, so the optimizer works.
+- `--keep best` ends with exactly the weights seen at the lowest validation loss, the first one on a tie.
 - The model file round-trips bit for bit, and truncated, padded or corrupted files are rejected with an error instead of a panic.
 - Generation is reproducible from a seed and runs past the context length.
 - With `--window slide`, every token past the context is the one a fresh pass over the previous 128 tokens would sample.

@@ -49,8 +49,15 @@ def evaluate(model: GPT, data: torch.Tensor, block: int, size: int, batches: int
 
 
 def fit(model: GPT, train: torch.Tensor, val: torch.Tensor, *, steps: int, batch_size: int, lr: float,
-        warmup: int = 100, weight_decay: float = 0.1, eval_every: int = 250, seed: int = 0, log=print) -> list[dict]:
-    """Run the optimization loop and return the loss log."""
+        warmup: int = 100, weight_decay: float = 0.1, eval_every: int = 250, seed: int = 0, keep: str = "last",
+        log=print) -> list[dict]:
+    """Run the optimization loop and return the loss log.
+
+    With keep="best" the model ends holding the weights from the evaluation with the lowest
+    validation loss instead of the weights after the last step.
+    """
+    if keep not in ("last", "best"):
+        raise ValueError(f"keep must be 'last' or 'best', not {keep!r}")
     generator = torch.Generator().manual_seed(seed)
     eval_generator = torch.Generator().manual_seed(seed + 1)
     # Weight decay on matrices only: decaying the norm gains just fights the normalization.
@@ -62,6 +69,7 @@ def fit(model: GPT, train: torch.Tensor, val: torch.Tensor, *, steps: int, batch
     )
     block = model.cfg.block_size
     history: list[dict] = []
+    best: tuple[float, int, dict] | None = None
     started = time.time()
     model.train()
     for step in range(steps + 1):
@@ -74,6 +82,8 @@ def fit(model: GPT, train: torch.Tensor, val: torch.Tensor, *, steps: int, batch
             }
             history.append(record)
             log(f"step {step:5d}  train {record['train']:.4f}  val {record['val']:.4f}  {record['seconds']:.0f}s")
+            if keep == "best" and (best is None or record["val"] < best[0]):
+                best = (record["val"], step, {name: t.detach().clone() for name, t in model.state_dict().items()})
             if step == steps:
                 break
         for group in optimizer.param_groups:
@@ -84,6 +94,9 @@ def fit(model: GPT, train: torch.Tensor, val: torch.Tensor, *, steps: int, batch
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
+    if best is not None and best[1] != steps:
+        model.load_state_dict(best[2])
+        log(f"kept the weights from step {best[1]} (val {best[0]:.4f})")
     return history
 
 
@@ -118,6 +131,8 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--prompt", default="ROMEO:\nWhat light")
+    parser.add_argument("--keep", choices=["last", "best"], default="last",
+                        help="export the weights after the last step, or the ones with the lowest validation loss")
     args = parser.parse_args()
 
     out = Path(args.out)
@@ -135,14 +150,17 @@ def main() -> None:
     split = int(len(ids) * 0.9)
     model = GPT(Config(tokenizer.vocab_size, args.dim, args.layers, args.heads, args.hidden, args.block))
     print(f"model: {model.n_params():,} parameters")
-    history = fit(model, ids[:split], ids[split:], steps=args.steps, batch_size=args.batch, lr=args.lr, seed=args.seed)
+    history = fit(model, ids[:split], ids[split:], steps=args.steps, batch_size=args.batch, lr=args.lr, seed=args.seed,
+                  keep=args.keep)
+    kept = min(history, key=lambda r: r["val"])["step"] if args.keep == "best" else args.steps
 
     torch.save({"config": model.cfg.to_dict(), "state": model.state_dict()}, out / "model.pt")
     size = export.write(model, tokenizer, out / "model.flm")
     write_fixtures(model, tokenizer, out, args.prompt)
     summary = {
         "config": model.cfg.to_dict(), "parameters": model.n_params(), "data_bytes": len(raw), "data_tokens": len(ids),
-        "steps": args.steps, "batch": args.batch, "lr": args.lr, "seed": args.seed, "model_bytes": size, "history": history,
+        "steps": args.steps, "kept_step": kept, "batch": args.batch, "lr": args.lr, "seed": args.seed,
+        "model_bytes": size, "history": history,
     }
     (out / "training_log.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {out / 'model.flm'} ({size:,} bytes)")

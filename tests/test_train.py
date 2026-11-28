@@ -6,6 +6,7 @@ import torch
 from forgelm import export
 from forgelm.model import GPT, Config
 from forgelm.tokenizer import Tokenizer
+from forgelm import train
 from forgelm.train import batch, fit, learning_rate, write_fixtures
 
 TEXT = b"to be, or not to be, that is the question: whether 'tis nobler in the mind to suffer. " * 40
@@ -40,6 +41,58 @@ def test_training_drives_the_loss_down_on_text_it_can_memorize():
     assert history[0]["train"] > 5.0
     assert history[-1]["train"] < 0.3
     assert [record["step"] for record in history] == [0, 150, 300]
+
+
+def scripted_fit(monkeypatch, val_losses, keep):
+    """Train the tiny model with evaluate() replaced by fixed losses; return the weights seen at each evaluation."""
+    losses = iter(loss for val in val_losses for loss in (1.0, val))
+    monkeypatch.setattr(train, "evaluate", lambda *args: next(losses))
+    net, _, ids = tiny()
+    seen, lines = [], []
+
+    def log(line):
+        lines.append(line)
+        if line.startswith("step"):
+            seen.append({name: t.detach().clone() for name, t in net.state_dict().items()})
+
+    eval_every = 4
+    history = fit(net, ids, ids, steps=eval_every * (len(val_losses) - 1), batch_size=8, lr=3e-3, warmup=2,
+                  eval_every=eval_every, keep=keep, log=log)
+    assert [record["val"] for record in history] == val_losses
+    return net, seen, lines
+
+
+def same_weights(net, state):
+    return all(torch.equal(t, state[name]) for name, t in net.state_dict().items())
+
+
+def test_keep_best_ends_with_the_weights_of_the_lowest_validation_loss(monkeypatch):
+    net, seen, lines = scripted_fit(monkeypatch, [5.0, 2.0, 2.5, 3.0], keep="best")
+    assert same_weights(net, seen[1])
+    assert not same_weights(net, seen[-1])
+    assert lines[-1] == "kept the weights from step 4 (val 2.0000)"
+
+
+def test_keep_best_takes_the_first_of_equal_losses(monkeypatch):
+    net, seen, _ = scripted_fit(monkeypatch, [5.0, 2.0, 2.0, 3.0], keep="best")
+    assert same_weights(net, seen[1])
+
+
+def test_keep_best_is_the_last_step_when_validation_keeps_improving(monkeypatch):
+    net, seen, lines = scripted_fit(monkeypatch, [5.0, 4.0, 3.0], keep="best")
+    assert same_weights(net, seen[-1])
+    assert lines[-1].startswith("step")
+
+
+def test_keep_last_ignores_validation_loss(monkeypatch):
+    net, seen, _ = scripted_fit(monkeypatch, [5.0, 2.0, 3.0], keep="last")
+    assert same_weights(net, seen[-1])
+
+
+def test_an_unknown_keep_policy_is_refused():
+    net, _, ids = tiny()
+    with pytest.raises(ValueError):
+        fit(net, ids, ids, steps=1, batch_size=4, lr=1e-3, keep="middle", log=lambda _: None)
 
 
 def test_the_model_file_round_trips_exactly(tmp_path):

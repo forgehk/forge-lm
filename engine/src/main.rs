@@ -4,11 +4,12 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use forgelm::{generate_with, Model, Window};
+use forgelm::{generate_with, score, Model, Window};
 
 const USAGE: &str = "usage:
   forge-lm info <model.flm>
   forge-lm encode <model.flm> <text>
+  forge-lm score <model.flm> <text-file>
   forge-lm generate <model.flm> [--prompt TEXT] [--tokens N] [--temperature T] [--top-k K] [--seed S]
                      [--window halve|slide]";
 
@@ -54,6 +55,19 @@ fn run(args: &[String]) -> Result<(), String> {
                 .map(u32::to_string)
                 .collect();
             println!("{}", ids.join(" "));
+            Ok(())
+        }
+        "score" => {
+            let file = rest.first().ok_or(USAGE)?;
+            let text = std::fs::read(file).map_err(|err| format!("cannot read {file}: {err}"))?;
+            let ids = model.tokenizer.encode(&text);
+            let started = Instant::now();
+            let s = score(&model, &ids).map_err(|err| err.to_string())?;
+            println!("tokens      {} ({} bytes)", s.tokens, s.bytes);
+            println!("loss        {:.4} nats/token", s.loss());
+            println!("perplexity  {:.2}", s.perplexity());
+            println!("bits/byte   {:.4}", s.bits_per_byte());
+            eprintln!("scored in {:.2}s", started.elapsed().as_secs_f64());
             Ok(())
         }
         "generate" => {

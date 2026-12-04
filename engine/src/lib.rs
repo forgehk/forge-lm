@@ -22,6 +22,7 @@ pub enum Error {
     Format(String),
     ContextFull(usize),
     BadToken(u32),
+    TooShort(usize),
 }
 
 impl fmt::Display for Error {
@@ -31,6 +32,7 @@ impl fmt::Display for Error {
             Error::Format(why) => write!(f, "not a valid model file: {why}"),
             Error::ContextFull(size) => write!(f, "the context is full ({size} tokens)"),
             Error::BadToken(id) => write!(f, "token {id} is not in the vocabulary"),
+            Error::TooShort(n) => write!(f, "scoring needs at least two tokens, got {n}"),
         }
     }
 }
@@ -608,6 +610,73 @@ pub fn generate_with(
         logits = session.feed(next)?.to_vec();
     }
     Ok(made)
+}
+
+/// How well a model predicts a sequence of tokens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Score {
+    /// Number of tokens that were predicted (every token after the first).
+    pub tokens: usize,
+    /// Bytes those tokens decode to.
+    pub bytes: usize,
+    /// Total negative log-likelihood of the predicted tokens, in nats.
+    pub nll: f64,
+}
+
+impl Score {
+    /// Mean loss in nats per token, the number the trainer logs.
+    pub fn loss(&self) -> f64 {
+        self.nll / self.tokens as f64
+    }
+
+    pub fn perplexity(&self) -> f64 {
+        self.loss().exp()
+    }
+
+    /// Bits per byte, which compares across tokenizers.
+    pub fn bits_per_byte(&self) -> f64 {
+        self.nll / std::f64::consts::LN_2 / self.bytes as f64
+    }
+}
+
+/// Negative log-probability of `target` under `logits`, computed in f64.
+pub fn nll(logits: &[f32], target: u32) -> f64 {
+    let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let sum: f64 = logits.iter().map(|&v| (v as f64 - max).exp()).sum();
+    max + sum.ln() - logits[target as usize] as f64
+}
+
+/// Score `ids` the way the trainer evaluates: cut the sequence into windows of
+/// `block_size` inputs, start each window from an empty context, and predict
+/// the token after every input. Each token after the first is predicted once.
+pub fn score(model: &Model, ids: &[u32]) -> Result<Score, Error> {
+    if ids.len() < 2 {
+        return Err(Error::TooShort(ids.len()));
+    }
+    let block = model.config.block_size;
+    let mut session = model.session();
+    let mut result = Score {
+        tokens: 0,
+        bytes: 0,
+        nll: 0.0,
+    };
+    let mut start = 0;
+    while start + 1 < ids.len() {
+        let end = (start + block).min(ids.len() - 1);
+        session.reset();
+        for i in start..end {
+            let target = ids[i + 1];
+            if target as usize >= model.config.vocab_size {
+                return Err(Error::BadToken(target));
+            }
+            let logits = session.feed(ids[i])?;
+            result.nll += nll(logits, target);
+            result.tokens += 1;
+            result.bytes += model.tokenizer.token_bytes(target).len();
+        }
+        start = end;
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

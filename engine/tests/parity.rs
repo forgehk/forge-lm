@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use forgelm::{generate, generate_with, sample, Error, Model, Rng, Window};
+use forgelm::{generate, generate_with, nll, sample, score, Error, Model, Rng, Window};
 
 fn models() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models")
@@ -287,4 +287,91 @@ fn sampling_at_low_temperature_concentrates_on_the_likely_tokens() {
         picks > 270,
         "the top token was drawn only {picks} of 300 times at temperature 0.05"
     );
+}
+
+fn log_softmax_nll(row: &[f32], target: u32) -> f64 {
+    let max = row
+        .iter()
+        .map(|&v| v as f64)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let sum: f64 = row.iter().map(|&v| (v as f64 - max).exp()).sum();
+    max + sum.ln() - row[target as usize] as f64
+}
+
+#[test]
+fn score_matches_the_loss_pytorch_logits_give() {
+    let model = load();
+    let (ids, rows) = reference();
+    let want: f64 = (1..ids.len())
+        .map(|i| log_softmax_nll(&rows[i - 1], ids[i]))
+        .sum::<f64>()
+        / (ids.len() - 1) as f64;
+    let got = score(&model, &ids).unwrap();
+    assert_eq!(got.tokens, ids.len() - 1);
+    assert!(
+        (got.loss() - want).abs() < 1e-4,
+        "engine loss {} against PyTorch {want}",
+        got.loss()
+    );
+}
+
+#[test]
+fn score_restarts_the_context_every_block_and_predicts_each_token_once() {
+    let model = load();
+    let block = model.config.block_size;
+    let text =
+        "First Citizen:\nBefore we proceed any further, hear me speak.\n\nAll:\nSpeak, speak.\n";
+    let ids = model.tokenizer.encode(text.repeat(12).as_bytes());
+    assert!(ids.len() > 2 * block + 1, "the text spans several windows");
+
+    let mut session = model.session();
+    let (mut total, mut count) = (0.0f64, 0usize);
+    for window in (0..ids.len() - 1).collect::<Vec<_>>().chunks(block) {
+        session.reset();
+        for &i in window {
+            total += nll(session.feed(ids[i]).unwrap(), ids[i + 1]);
+            count += 1;
+        }
+    }
+    let got = score(&model, &ids).unwrap();
+    assert_eq!(got.tokens, ids.len() - 1);
+    assert_eq!(count, got.tokens);
+    assert!((got.nll - total).abs() < 1e-9);
+    let bytes: usize = ids[1..]
+        .iter()
+        .map(|&t| model.tokenizer.token_bytes(t).len())
+        .sum();
+    assert_eq!(got.bytes, bytes);
+}
+
+#[test]
+fn shakespeare_scores_better_than_shuffled_shakespeare() {
+    let model = load();
+    let text = b"KING RICHARD III:\nNow is the winter of our discontent\nMade glorious summer by this sun of York;\n";
+    let real = score(&model, &model.tokenizer.encode(text)).unwrap();
+    let mut shuffled = text.to_vec();
+    let mut rng = Rng::new(3);
+    for i in (1..shuffled.len()).rev() {
+        let j = (rng.next_f32() * (i + 1) as f32) as usize % (i + 1);
+        shuffled.swap(i, j);
+    }
+    let noise = score(&model, &model.tokenizer.encode(&shuffled)).unwrap();
+    assert!(
+        real.bits_per_byte() + 1.0 < noise.bits_per_byte(),
+        "real {} bits/byte, shuffled {}",
+        real.bits_per_byte(),
+        noise.bits_per_byte()
+    );
+    assert!(real.perplexity() < (model.config.vocab_size as f64));
+}
+
+#[test]
+fn scoring_rejects_short_input_and_bad_tokens() {
+    let model = load();
+    assert!(matches!(score(&model, &[]), Err(Error::TooShort(0))));
+    assert!(matches!(score(&model, &[65]), Err(Error::TooShort(1))));
+    assert!(matches!(
+        score(&model, &[65, 9999]),
+        Err(Error::BadToken(9999))
+    ));
 }

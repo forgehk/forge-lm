@@ -76,6 +76,16 @@ The tokenizer is held to the same standard. A fixture of awkward inputs (empty, 
 
 Loss is in nats per token. Uniform guessing over 512 tokens is ln 512 = 6.24, which is where it starts.
 
+The table comes from the trainer, which estimates each loss from 256 random windows. The engine can score a whole file instead: `forge-lm score` cuts it into windows of 128 tokens and predicts every token once, the way the trainer evaluates. Over the full held-out split (the last 55,042 tokens of the corpus) the released model scores 3.122 nats per token, perplexity 22.7, 2.24 bits per byte, in 24 seconds (`heldout.txt` is the text of those tokens):
+
+```console
+$ cargo run --release -- score ../models/shakespeare.flm heldout.txt
+tokens      55041 (110886 bytes)
+loss        3.1222 nats/token
+perplexity  22.70
+bits/byte   2.2358
+```
+
 Read the table honestly: validation loss bottoms out near step 1000 and training loss keeps falling. From there the model is memorizing its megabyte, not generalizing. The released file is the last step, not the best one. Training with `--keep best` exports the weights from the evaluation with the lowest validation loss instead (the step is recorded as `kept_step` in the loss log). A larger corpus is the fix, not more steps. At the best point, 3.00 nats per token is 1.48 nats per byte, about where character-level models of this size land on the same text.
 
 ## Use
@@ -87,6 +97,7 @@ cd engine
 cargo run --release -- info ../models/shakespeare.flm
 cargo run --release -- generate ../models/shakespeare.flm --prompt "ROMEO:" --tokens 200 --temperature 0.8 --top-k 40 --seed 1
 cargo run --release -- generate ../models/shakespeare.flm --prompt "ROMEO:" --tokens 300 --window slide
+cargo run --release -- score ../models/shakespeare.flm some.txt
 ```
 
 Train your own:
@@ -106,7 +117,7 @@ python -m forgelm.generate runs/shakespeare/model.flm --prompt "ROMEO:"
 
 ```bash
 pytest -q                        # 50 tests: tokenizer, model, trainer, file format, the released model
-cd engine && cargo test --release    # 22 tests: arithmetic, tokenizer, parity with PyTorch, damaged files
+cd engine && cargo test --release    # 26 tests: arithmetic, tokenizer, parity with PyTorch, scoring, damaged files
 ```
 
 Some of what they check:
@@ -116,6 +127,7 @@ Some of what they check:
 - Training drives the loss below 0.3 on text small enough to memorize, so the optimizer works.
 - `--keep best` ends with exactly the weights seen at the lowest validation loss, the first one on a tie.
 - The model file round-trips bit for bit, and truncated, padded or corrupted files are rejected with an error instead of a panic.
+- `score` gives the same loss PyTorch's logits give for the reference prompt, and predicts every token exactly once across context windows.
 - Generation is reproducible from a seed and runs past the context length.
 - With `--window slide`, every token past the context is the one a fresh pass over the previous 128 tokens would sample.
 

@@ -4,12 +4,12 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use forgelm::{generate_with, score, Model, Window};
+use forgelm::{generate_with, score_with, Model, Window};
 
 const USAGE: &str = "usage:
   forge-lm info <model.flm>
   forge-lm encode <model.flm> <text>
-  forge-lm score <model.flm> <text-file>
+  forge-lm score <model.flm> <text-file> [--threads N]
   forge-lm generate <model.flm> [--prompt TEXT] [--tokens N] [--temperature T] [--top-k K] [--seed S]
                      [--window halve|slide]";
 
@@ -59,15 +59,36 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "score" => {
             let file = rest.first().ok_or(USAGE)?;
+            let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let mut flags = rest[1..].iter();
+            while let Some(flag) = flags.next() {
+                let value = flags
+                    .next()
+                    .ok_or_else(|| format!("{flag} needs a value"))?;
+                match flag.as_str() {
+                    "--threads" => {
+                        threads = value
+                            .parse()
+                            .ok()
+                            .filter(|&n| n > 0)
+                            .ok_or_else(|| format!("{value} is not a valid value for {flag}"))?
+                    }
+                    _ => return Err(format!("unknown option {flag}\n{USAGE}")),
+                }
+            }
             let text = std::fs::read(file).map_err(|err| format!("cannot read {file}: {err}"))?;
             let ids = model.tokenizer.encode(&text);
             let started = Instant::now();
-            let s = score(&model, &ids).map_err(|err| err.to_string())?;
+            let s = score_with(&model, &ids, threads).map_err(|err| err.to_string())?;
             println!("tokens      {} ({} bytes)", s.tokens, s.bytes);
             println!("loss        {:.4} nats/token", s.loss());
             println!("perplexity  {:.2}", s.perplexity());
             println!("bits/byte   {:.4}", s.bits_per_byte());
-            eprintln!("scored in {:.2}s", started.elapsed().as_secs_f64());
+            eprintln!(
+                "scored in {:.2}s on {threads} thread{}",
+                started.elapsed().as_secs_f64(),
+                if threads == 1 { "" } else { "s" }
+            );
             Ok(())
         }
         "generate" => {

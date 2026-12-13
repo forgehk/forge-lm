@@ -650,33 +650,86 @@ pub fn nll(logits: &[f32], target: u32) -> f64 {
 /// `block_size` inputs, start each window from an empty context, and predict
 /// the token after every input. Each token after the first is predicted once.
 pub fn score(model: &Model, ids: &[u32]) -> Result<Score, Error> {
+    score_with(model, ids, 1)
+}
+
+/// [`score`] with the windows spread over up to `threads` threads.
+///
+/// Windows are independent, so each thread scores a contiguous run of them
+/// with its own session. The per-window totals are added in window order, so
+/// the result is bit for bit the same for every thread count.
+pub fn score_with(model: &Model, ids: &[u32], threads: usize) -> Result<Score, Error> {
     if ids.len() < 2 {
         return Err(Error::TooShort(ids.len()));
     }
     let block = model.config.block_size;
-    let mut session = model.session();
+    let mut windows = Vec::new();
+    let mut start = 0;
+    while start + 1 < ids.len() {
+        let end = (start + block).min(ids.len() - 1);
+        windows.push((start, end));
+        start = end;
+    }
+    let threads = threads.clamp(1, windows.len());
+    let per_thread = windows.len().div_ceil(threads);
+    let parts: Vec<Result<Vec<Score>, Error>> = if threads == 1 {
+        vec![score_windows(model, ids, &windows)]
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = windows
+                .chunks(per_thread)
+                .map(|run| scope.spawn(move || score_windows(model, ids, run)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("scoring thread panicked"))
+                .collect()
+        })
+    };
     let mut result = Score {
         tokens: 0,
         bytes: 0,
         nll: 0.0,
     };
-    let mut start = 0;
-    while start + 1 < ids.len() {
-        let end = (start + block).min(ids.len() - 1);
+    for part in parts {
+        for window in part? {
+            result.tokens += window.tokens;
+            result.bytes += window.bytes;
+            result.nll += window.nll;
+        }
+    }
+    Ok(result)
+}
+
+/// Score each `(start, end)` window from an empty context, one total per window.
+/// Stops at the first bad token, which is the earliest one in this run.
+fn score_windows(
+    model: &Model,
+    ids: &[u32],
+    windows: &[(usize, usize)],
+) -> Result<Vec<Score>, Error> {
+    let mut session = model.session();
+    let mut totals = Vec::with_capacity(windows.len());
+    for &(start, end) in windows {
         session.reset();
+        let mut total = Score {
+            tokens: 0,
+            bytes: 0,
+            nll: 0.0,
+        };
         for i in start..end {
             let target = ids[i + 1];
             if target as usize >= model.config.vocab_size {
                 return Err(Error::BadToken(target));
             }
             let logits = session.feed(ids[i])?;
-            result.nll += nll(logits, target);
-            result.tokens += 1;
-            result.bytes += model.tokenizer.token_bytes(target).len();
+            total.nll += nll(logits, target);
+            total.tokens += 1;
+            total.bytes += model.tokenizer.token_bytes(target).len();
         }
-        start = end;
+        totals.push(total);
     }
-    Ok(result)
+    Ok(totals)
 }
 
 #[cfg(test)]

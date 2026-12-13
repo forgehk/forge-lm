@@ -76,7 +76,7 @@ The tokenizer is held to the same standard. A fixture of awkward inputs (empty, 
 
 Loss is in nats per token. Uniform guessing over 512 tokens is ln 512 = 6.24, which is where it starts.
 
-The table comes from the trainer, which estimates each loss from 256 random windows. The engine can score a whole file instead: `forge-lm score` cuts it into windows of 128 tokens and predicts every token once, the way the trainer evaluates. Over the full held-out split (the last 55,042 tokens of the corpus) the released model scores 3.122 nats per token, perplexity 22.7, 2.24 bits per byte, in 24 seconds (`heldout.txt` is the text of those tokens):
+The table comes from the trainer, which estimates each loss from 256 random windows. The engine can score a whole file instead: `forge-lm score` cuts it into windows of 128 tokens and predicts every token once, the way the trainer evaluates. Over the full held-out split (the last 55,042 tokens of the corpus) the released model scores 3.122 nats per token, perplexity 22.7, 2.24 bits per byte (`heldout.txt` is the text of those tokens). Windows are independent, so `score` spreads them over every core by default (`--threads N` to choose); the result is bit for bit the same for any thread count, and two cores take 12 seconds instead of 24:
 
 ```console
 $ cargo run --release -- score ../models/shakespeare.flm heldout.txt
@@ -97,7 +97,7 @@ cd engine
 cargo run --release -- info ../models/shakespeare.flm
 cargo run --release -- generate ../models/shakespeare.flm --prompt "ROMEO:" --tokens 200 --temperature 0.8 --top-k 40 --seed 1
 cargo run --release -- generate ../models/shakespeare.flm --prompt "ROMEO:" --tokens 300 --window slide
-cargo run --release -- score ../models/shakespeare.flm some.txt
+cargo run --release -- score ../models/shakespeare.flm some.txt --threads 4
 ```
 
 Train your own:
@@ -117,7 +117,7 @@ python -m forgelm.generate runs/shakespeare/model.flm --prompt "ROMEO:"
 
 ```bash
 pytest -q                        # 50 tests: tokenizer, model, trainer, file format, the released model
-cd engine && cargo test --release    # 26 tests: arithmetic, tokenizer, parity with PyTorch, scoring, damaged files
+cd engine && cargo test --release    # 28 tests: arithmetic, tokenizer, parity with PyTorch, scoring, damaged files
 ```
 
 Some of what they check:
@@ -128,6 +128,7 @@ Some of what they check:
 - `--keep best` ends with exactly the weights seen at the lowest validation loss, the first one on a tie.
 - The model file round-trips bit for bit, and truncated, padded or corrupted files are rejected with an error instead of a panic.
 - `score` gives the same loss PyTorch's logits give for the reference prompt, and predicts every token exactly once across context windows.
+- Scoring on any number of threads gives the same total to the last bit as one thread, and reports the earliest bad token.
 - Generation is reproducible from a seed and runs past the context length.
 - With `--window slide`, every token past the context is the one a fresh pass over the previous 128 tokens would sample.
 
@@ -136,7 +137,7 @@ CI runs the Python suite on 3.10 and 3.12 and the engine on Linux and Windows.
 ## Limits
 
 - The model is tiny and its corpus is one megabyte. It is a complete, working pipeline, not a useful assistant.
-- The engine is scalar f32 on one thread. No SIMD, no batching, no quantization. It is fast only because the model is small.
+- The engine is scalar f32. Generation runs on one thread; only `score` uses several, one context window per thread at a time. No SIMD, no batching, no quantization. It is fast only because the model is small.
 - When the context fills, the engine by default keeps the second half and re-feeds it from position zero, so it samples differently from PyTorch past 128 tokens. `--window slide` predicts every token from exactly the last 128, as PyTorch's `generate` does (a 260-token greedy run from `First Citizen:` matches PyTorch byte for byte), at about 26 tokens/s instead of 1,100, because every token past the context recomputes the whole window.
 - Training is CPU only as written.
 

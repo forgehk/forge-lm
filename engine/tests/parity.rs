@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use forgelm::{generate, generate_with, nll, sample, score, Error, Model, Rng, Window};
+use forgelm::{generate, generate_with, nll, sample, score, score_with, Error, Model, Rng, Window};
 
 fn models() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models")
@@ -374,4 +374,50 @@ fn scoring_rejects_short_input_and_bad_tokens() {
         score(&model, &[65, 9999]),
         Err(Error::BadToken(9999))
     ));
+}
+
+#[test]
+fn threaded_scoring_is_bit_for_bit_the_same_as_one_thread() {
+    let model = load();
+    let block = model.config.block_size;
+    let text =
+        "MENENIUS:\nWhat work's, my countrymen, in hand? where go you\nWith bats and clubs?\n";
+    let ids = model.tokenizer.encode(text.repeat(40).as_bytes());
+    let windows = (ids.len() - 1).div_ceil(block);
+    assert!(windows >= 5, "the text spans {windows} windows");
+
+    let one = score(&model, &ids).unwrap();
+    for threads in [0, 2, 3, windows - 1, windows, 64] {
+        let got = score_with(&model, &ids, threads).unwrap();
+        assert_eq!(got.tokens, one.tokens, "{threads} threads");
+        assert_eq!(got.bytes, one.bytes, "{threads} threads");
+        assert_eq!(
+            got.nll.to_bits(),
+            one.nll.to_bits(),
+            "{threads} threads gave {} nats, one thread {}",
+            got.nll,
+            one.nll
+        );
+    }
+}
+
+#[test]
+fn threaded_scoring_reports_the_earliest_bad_token() {
+    let model = load();
+    let block = model.config.block_size;
+    let mut ids = model
+        .tokenizer
+        .encode("All:\nSpeak, speak.\n".repeat(80).as_bytes());
+    assert!(ids.len() > 4 * block + 1);
+    ids[block + 5] = 9998;
+    ids[3 * block + 5] = 9999;
+    for threads in [1, 2, 4] {
+        assert!(
+            matches!(
+                score_with(&model, &ids, threads),
+                Err(Error::BadToken(9998))
+            ),
+            "{threads} threads"
+        );
+    }
 }

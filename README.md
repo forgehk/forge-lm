@@ -27,7 +27,7 @@ One friends, I'll depose him.
 CORIOLANUS:
 I know it, sir. Can you speak? You know you what
 He has for your count
-120 tokens in 0.10s (1222 tokens/s)
+120 tokens in 0.04s (2802 tokens/s)
 ```
 
 It is 857,216 parameters trained on one megabyte of Shakespeare. It has learned the shape of a play, who speaks in which one, and a lot of words. It has not learned meaning, and it invents some words. That is what a model this size does.
@@ -48,7 +48,7 @@ The trainer writes the logits PyTorch computes for a prompt, one row per positio
 
 ```console
 $ cargo test --release --test parity logits_match -- --nocapture
-largest difference from PyTorch over 4608 logits: 1.1570752e-5
+largest difference from PyTorch over 4608 logits: 9.775162e-6
 ```
 
 The tokenizer is held to the same standard. A fixture of awkward inputs (empty, whitespace only, tabs and CRLF, accented Latin, Japanese, an emoji) must encode to identical ids in Python and Rust. Both sides implement the same two rules: cut text into chunks of whitespace then non-whitespace, and apply merges inside a chunk in the order they were learned.
@@ -76,7 +76,7 @@ The tokenizer is held to the same standard. A fixture of awkward inputs (empty, 
 
 Loss is in nats per token. Uniform guessing over 512 tokens is ln 512 = 6.24, which is where it starts.
 
-The table comes from the trainer, which estimates each loss from 256 random windows. The engine can score a whole file instead: `forge-lm score` cuts it into windows of 128 tokens and predicts every token once, the way the trainer evaluates. Over the full held-out split (the last 55,042 tokens of the corpus) the released model scores 3.122 nats per token, perplexity 22.7, 2.24 bits per byte (`heldout.txt` is the text of those tokens). Windows are independent, so `score` spreads them over every core by default (`--threads N` to choose); the result is bit for bit the same for any thread count, and two cores take 12 seconds instead of 24:
+The table comes from the trainer, which estimates each loss from 256 random windows. The engine can score a whole file instead: `forge-lm score` cuts it into windows of 128 tokens and predicts every token once, the way the trainer evaluates. Over the full held-out split (the last 55,042 tokens of the corpus) the released model scores 3.122 nats per token, perplexity 22.7, 2.24 bits per byte (`heldout.txt` is the text of those tokens). Windows are independent, so `score` spreads them over every core by default (`--threads N` to choose); the result is bit for bit the same for any thread count, and two cores take 5 seconds instead of 9:
 
 ```console
 $ cargo run --release -- score ../models/shakespeare.flm heldout.txt
@@ -117,7 +117,7 @@ python -m forgelm.generate runs/shakespeare/model.flm --prompt "ROMEO:"
 
 ```bash
 pytest -q                        # 50 tests: tokenizer, model, trainer, file format, the released model
-cd engine && cargo test --release    # 28 tests: arithmetic, tokenizer, parity with PyTorch, scoring, damaged files
+cd engine && cargo test --release    # 30 tests: arithmetic, tokenizer, parity with PyTorch, scoring, damaged files
 ```
 
 Some of what they check:
@@ -127,6 +127,7 @@ Some of what they check:
 - Training drives the loss below 0.3 on text small enough to memorize, so the optimizer works.
 - `--keep best` ends with exactly the weights seen at the lowest validation loss, the first one on a tie.
 - The model file round-trips bit for bit, and truncated, padded or corrupted files are rejected with an error instead of a panic.
+- The dot product counts every element exactly once at every length, and stays within the rounding bound of the same sum in f64.
 - `score` gives the same loss PyTorch's logits give for the reference prompt, and predicts every token exactly once across context windows.
 - Scoring on any number of threads gives the same total to the last bit as one thread, and reports the earliest bad token.
 - Generation is reproducible from a seed and runs past the context length.
@@ -137,8 +138,8 @@ CI runs the Python suite on 3.10 and 3.12 and the engine on Linux and Windows.
 ## Limits
 
 - The model is tiny and its corpus is one megabyte. It is a complete, working pipeline, not a useful assistant.
-- The engine is scalar f32. Generation runs on one thread; only `score` uses several, one context window per thread at a time. No SIMD, no batching, no quantization. It is fast only because the model is small.
-- When the context fills, the engine by default keeps the second half and re-feeds it from position zero, so it samples differently from PyTorch past 128 tokens. `--window slide` predicts every token from exactly the last 128, as PyTorch's `generate` does (a 260-token greedy run from `First Citizen:` matches PyTorch byte for byte), at about 26 tokens/s instead of 1,100, because every token past the context recomputes the whole window.
+- The engine is plain f32. The dot product keeps eight separate sums so the compiler can use vector registers, which made it two to three times faster than adding in order, but there are no hand-written SIMD kernels, no batching and no quantization. Generation runs on one thread; only `score` uses several, one context window per thread at a time.
+- When the context fills, the engine by default keeps the second half and re-feeds it from position zero, so it samples differently from PyTorch past 128 tokens. `--window slide` predicts every token from exactly the last 128, as PyTorch's `generate` does (a 260-token greedy run from `First Citizen:` matches PyTorch byte for byte), at about 60 tokens/s instead of 2,800, because every token past the context recomputes the whole window.
 - Training is CPU only as written.
 
 ## License

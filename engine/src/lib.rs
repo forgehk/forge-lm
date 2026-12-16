@@ -344,8 +344,31 @@ fn matvec(out: &mut [f32], w: &[f32], x: &[f32]) {
     }
 }
 
+/// Running sums kept by [`dot`].
+const LANES: usize = 8;
+
+/// Dot product as `LANES` interleaved sums that are added together at the end.
+///
+/// Float addition is not associative, so the compiler has to keep one running
+/// sum in order, one element at a time. Separate sums have no order between
+/// them, which lets it put them in vector registers on any target. The order is
+/// fixed here and not by the CPU, so the result does not depend on register width.
 fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    debug_assert_eq!(a.len(), b.len());
+    let (a_blocks, b_blocks) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
+    let tail: f32 = a_blocks
+        .remainder()
+        .iter()
+        .zip(b_blocks.remainder())
+        .map(|(x, y)| x * y)
+        .sum();
+    let mut sums = [0.0f32; LANES];
+    for (x, y) in a_blocks.zip(b_blocks) {
+        for lane in 0..LANES {
+            sums[lane] += x[lane] * y[lane];
+        }
+    }
+    sums.iter().sum::<f32>() + tail
 }
 
 fn add(x: &mut [f32], delta: &[f32]) {
@@ -769,6 +792,33 @@ mod tests {
         let near = dot(&at(a, 5), &at(b, 3));
         let far = dot(&at(a, 9), &at(b, 7));
         assert!((near - far).abs() < 1e-4, "{near} vs {far}");
+    }
+
+    #[test]
+    fn dot_counts_every_element_once_at_every_length() {
+        // Small integers are exact in f32, so any order of addition gives the same sum.
+        for len in 0..=4 * LANES + 3 {
+            let a: Vec<f32> = (0..len).map(|i| i as f32 + 1.0).collect();
+            let b: Vec<f32> = (0..len).map(|i| (i % 7) as f32 - 3.0).collect();
+            let want: i64 = (0..len as i64).map(|i| (i + 1) * (i % 7 - 3)).sum();
+            assert_eq!(dot(&a, &b), want as f32, "length {len}");
+        }
+    }
+
+    #[test]
+    fn dot_stays_within_rounding_of_the_f64_sum() {
+        let mut rng = Rng::new(5);
+        for len in [1, 7, 8, 9, 32, 128, 344, 1001] {
+            let mut draw = || -> Vec<f32> { (0..len).map(|_| rng.next_f32() - 0.5).collect() };
+            let (a, b) = (draw(), draw());
+            let terms = || a.iter().zip(&b).map(|(&x, &y)| x as f64 * y as f64);
+            let want: f64 = terms().sum();
+            let size: f64 = terms().map(f64::abs).sum();
+            // Each term is rounded once as a product and at most `len` times in sums.
+            let bound = (len + 1) as f64 * f32::EPSILON as f64 * size;
+            let got = dot(&a, &b) as f64;
+            assert!((got - want).abs() <= bound, "length {len}: {got} vs {want}");
+        }
     }
 
     #[test]

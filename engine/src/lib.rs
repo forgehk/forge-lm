@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
+use std::mem::size_of_val;
 use std::path::Path;
 
 const MAGIC: &[u8; 4] = b"FLM1";
@@ -56,22 +57,135 @@ pub struct Config {
     pub eps: f32,
 }
 
+/// A weight matrix, row-major with `cols` columns.
+struct Matrix {
+    cols: usize,
+    weights: Weights,
+}
+
+enum Weights {
+    F32(Vec<f32>),
+    /// One byte per weight. Row `r` stands for `data[r][c] * scales[r]`.
+    I8 {
+        data: Vec<i8>,
+        scales: Vec<f32>,
+    },
+}
+
+impl Matrix {
+    fn new(cols: usize, weights: Vec<f32>) -> Matrix {
+        debug_assert_eq!(weights.len() % cols, 0);
+        Matrix {
+            cols,
+            weights: Weights::F32(weights),
+        }
+    }
+
+    /// Number of weights, whatever they are stored as.
+    fn len(&self) -> usize {
+        match &self.weights {
+            Weights::F32(w) => w.len(),
+            Weights::I8 { data, .. } => data.len(),
+        }
+    }
+
+    /// Bytes of memory the weights take, scales included.
+    fn bytes(&self) -> usize {
+        match &self.weights {
+            Weights::F32(w) => size_of_val(w.as_slice()),
+            Weights::I8 { data, scales } => data.len() + size_of_val(scales.as_slice()),
+        }
+    }
+
+    /// Round every weight to one of 255 evenly spaced steps between minus and
+    /// plus the largest magnitude in its row. Each row gets its own step, so one
+    /// large weight only costs precision in the row it is in.
+    fn quantize(&mut self) {
+        let Weights::F32(w) = &self.weights else {
+            return;
+        };
+        let mut data = Vec::with_capacity(w.len());
+        let mut scales = Vec::with_capacity(w.len() / self.cols);
+        for row in w.chunks_exact(self.cols) {
+            let largest = row.iter().fold(0.0f32, |max, v| max.max(v.abs()));
+            let scale = largest / 127.0;
+            // A row of zeros has no step. Dividing by one keeps it at zero.
+            let step = if scale > 0.0 { scale } else { 1.0 };
+            data.extend(row.iter().map(|v| (v / step).round() as i8));
+            scales.push(scale);
+        }
+        self.weights = Weights::I8 { data, scales };
+    }
+
+    /// Copy row `index` into `out` as f32.
+    fn row(&self, index: usize, out: &mut [f32]) {
+        let span = index * self.cols..(index + 1) * self.cols;
+        match &self.weights {
+            Weights::F32(w) => out.copy_from_slice(&w[span]),
+            Weights::I8 { data, scales } => {
+                for (o, &v) in out.iter_mut().zip(&data[span]) {
+                    *o = v as f32 * scales[index];
+                }
+            }
+        }
+    }
+
+    /// `out = self * x`.
+    fn mul(&self, out: &mut [f32], x: &[f32]) {
+        debug_assert_eq!(x.len(), self.cols);
+        debug_assert_eq!(self.len(), out.len() * x.len());
+        match &self.weights {
+            Weights::F32(w) => {
+                for (o, row) in out.iter_mut().zip(w.chunks_exact(self.cols)) {
+                    *o = dot(row, x);
+                }
+            }
+            Weights::I8 { data, scales } => {
+                let rows = data.chunks_exact(self.cols).zip(scales);
+                for (o, (row, scale)) in out.iter_mut().zip(rows) {
+                    *o = dot(row, x) * scale;
+                }
+            }
+        }
+    }
+}
+
 struct Layer {
     norm1: Vec<f32>,
-    wq: Vec<f32>,
-    wk: Vec<f32>,
-    wv: Vec<f32>,
-    wo: Vec<f32>,
+    wq: Matrix,
+    wk: Matrix,
+    wv: Matrix,
+    wo: Matrix,
     norm2: Vec<f32>,
-    w1: Vec<f32>,
-    w2: Vec<f32>,
-    w3: Vec<f32>,
+    w1: Matrix,
+    w2: Matrix,
+    w3: Matrix,
+}
+
+impl Layer {
+    fn matrices(&self) -> [&Matrix; 7] {
+        [
+            &self.wq, &self.wk, &self.wv, &self.wo, &self.w1, &self.w2, &self.w3,
+        ]
+    }
+
+    fn matrices_mut(&mut self) -> [&mut Matrix; 7] {
+        [
+            &mut self.wq,
+            &mut self.wk,
+            &mut self.wv,
+            &mut self.wo,
+            &mut self.w1,
+            &mut self.w2,
+            &mut self.w3,
+        ]
+    }
 }
 
 pub struct Model {
     pub config: Config,
     pub tokenizer: Tokenizer,
-    tok: Vec<f32>,
+    tok: Matrix,
     layers: Vec<Layer>,
     norm: Vec<f32>,
     freqs: Vec<f32>,
@@ -114,8 +228,10 @@ impl<'a> Reader<'a> {
             .ok_or_else(|| Error::Format(format!("{what} is impossibly large")))?;
         let bytes = self.take(size, what)?;
         Ok(bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
             .collect())
     }
 }
@@ -166,19 +282,19 @@ impl Model {
             merges.push((left, right));
         }
 
-        let tok = r.tensor(vocab_size * dim, "the token embedding")?;
+        let tok = Matrix::new(dim, r.tensor(vocab_size * dim, "the token embedding")?);
         let mut layers = Vec::with_capacity(n_layers);
         for _ in 0..n_layers {
             layers.push(Layer {
                 norm1: r.tensor(dim, "a layer")?,
-                wq: r.tensor(dim * dim, "a layer")?,
-                wk: r.tensor(dim * dim, "a layer")?,
-                wv: r.tensor(dim * dim, "a layer")?,
-                wo: r.tensor(dim * dim, "a layer")?,
+                wq: Matrix::new(dim, r.tensor(dim * dim, "a layer")?),
+                wk: Matrix::new(dim, r.tensor(dim * dim, "a layer")?),
+                wv: Matrix::new(dim, r.tensor(dim * dim, "a layer")?),
+                wo: Matrix::new(dim, r.tensor(dim * dim, "a layer")?),
                 norm2: r.tensor(dim, "a layer")?,
-                w1: r.tensor(hidden * dim, "a layer")?,
-                w2: r.tensor(dim * hidden, "a layer")?,
-                w3: r.tensor(hidden * dim, "a layer")?,
+                w1: Matrix::new(dim, r.tensor(hidden * dim, "a layer")?),
+                w2: Matrix::new(hidden, r.tensor(dim * hidden, "a layer")?),
+                w3: Matrix::new(dim, r.tensor(hidden * dim, "a layer")?),
             });
         }
         let norm = r.tensor(dim, "the final norm")?;
@@ -212,18 +328,39 @@ impl Model {
     }
 
     pub fn n_params(&self) -> usize {
-        let per_layer: usize = self.layers.first().map_or(0, |l| {
-            l.norm1.len()
-                + l.wq.len()
-                + l.wk.len()
-                + l.wv.len()
-                + l.wo.len()
-                + l.norm2.len()
-                + l.w1.len()
-                + l.w2.len()
-                + l.w3.len()
-        });
-        self.tok.len() + per_layer * self.layers.len() + self.norm.len()
+        let layers: usize = self
+            .layers
+            .iter()
+            .map(|l| {
+                let matrices: usize = l.matrices().iter().map(|m| m.len()).sum();
+                matrices + l.norm1.len() + l.norm2.len()
+            })
+            .sum();
+        self.tok.len() + layers + self.norm.len()
+    }
+
+    /// Bytes of memory the weights take.
+    pub fn weight_bytes(&self) -> usize {
+        let layers: usize = self
+            .layers
+            .iter()
+            .map(|l| {
+                let matrices: usize = l.matrices().iter().map(|m| m.bytes()).sum();
+                matrices + size_of_val(l.norm1.as_slice()) + size_of_val(l.norm2.as_slice())
+            })
+            .sum();
+        self.tok.bytes() + layers + size_of_val(self.norm.as_slice())
+    }
+
+    /// Store every weight matrix as one signed byte per weight plus one f32
+    /// scale per row, about a quarter of the memory. The norm gains stay f32.
+    /// This changes the logits slightly; [`score`] measures by how much it matters.
+    pub fn quantize(mut self) -> Model {
+        self.tok.quantize();
+        for layer in &mut self.layers {
+            layer.matrices_mut().into_iter().for_each(Matrix::quantize);
+        }
+        self
     }
 
     /// Start a fresh context with an empty key-value cache.
@@ -274,7 +411,8 @@ impl Session<'_> {
         let head_dim = dim / heads;
         let scale = 1.0 / (head_dim as f32).sqrt();
 
-        let mut x = m.tok[token as usize * dim..(token as usize + 1) * dim].to_vec();
+        let mut x = vec![0.0f32; dim];
+        m.tok.row(token as usize, &mut x);
         let mut h = vec![0.0f32; dim];
         let mut q = vec![0.0f32; dim];
         let mut k = vec![0.0f32; dim];
@@ -287,9 +425,9 @@ impl Session<'_> {
 
         for (index, layer) in m.layers.iter().enumerate() {
             rmsnorm(&mut h, &x, &layer.norm1, c.eps);
-            matvec(&mut q, &layer.wq, &h);
-            matvec(&mut k, &layer.wk, &h);
-            matvec(&mut v, &layer.wv, &h);
+            layer.wq.mul(&mut q, &h);
+            layer.wk.mul(&mut k, &h);
+            layer.wv.mul(&mut v, &h);
             for head in 0..heads {
                 let span = head * head_dim..(head + 1) * head_dim;
                 rotate(&mut q[span.clone()], self.pos, &m.freqs);
@@ -316,31 +454,23 @@ impl Session<'_> {
                     }
                 }
             }
-            matvec(&mut delta, &layer.wo, &attended);
+            layer.wo.mul(&mut delta, &attended);
             add(&mut x, &delta);
 
             rmsnorm(&mut h, &x, &layer.norm2, c.eps);
-            matvec(&mut gate, &layer.w1, &h);
-            matvec(&mut lin, &layer.w3, &h);
+            layer.w1.mul(&mut gate, &h);
+            layer.w3.mul(&mut lin, &h);
             for (g, &l) in gate.iter_mut().zip(&lin) {
                 *g = silu(*g) * l;
             }
-            matvec(&mut delta, &layer.w2, &gate);
+            layer.w2.mul(&mut delta, &gate);
             add(&mut x, &delta);
         }
 
         rmsnorm(&mut h, &x, &m.norm, c.eps);
-        matvec(&mut self.logits, &m.tok, &h);
+        m.tok.mul(&mut self.logits, &h);
         self.pos += 1;
         Ok(&self.logits)
-    }
-}
-
-/// `out = w * x`, with `w` stored row-major as `out.len()` rows of `x.len()` columns.
-fn matvec(out: &mut [f32], w: &[f32], x: &[f32]) {
-    debug_assert_eq!(w.len(), out.len() * x.len());
-    for (o, row) in out.iter_mut().zip(w.chunks_exact(x.len())) {
-        *o = dot(row, x);
     }
 }
 
@@ -353,19 +483,18 @@ const LANES: usize = 8;
 /// sum in order, one element at a time. Separate sums have no order between
 /// them, which lets it put them in vector registers on any target. The order is
 /// fixed here and not by the CPU, so the result does not depend on register width.
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+///
+/// `a` holds f32 or i8 weights. Every i8 is exact in f32, so the conversion adds
+/// no rounding of its own.
+fn dot<W: Copy + Into<f32>>(a: &[W], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
-    let (a_blocks, b_blocks) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
-    let tail: f32 = a_blocks
-        .remainder()
-        .iter()
-        .zip(b_blocks.remainder())
-        .map(|(x, y)| x * y)
-        .sum();
+    let (a_blocks, a_tail) = a.as_chunks::<LANES>();
+    let (b_blocks, b_tail) = b.as_chunks::<LANES>();
+    let tail: f32 = a_tail.iter().zip(b_tail).map(|(&x, y)| x.into() * y).sum();
     let mut sums = [0.0f32; LANES];
-    for (x, y) in a_blocks.zip(b_blocks) {
+    for (x, y) in a_blocks.iter().zip(b_blocks) {
         for lane in 0..LANES {
-            sums[lane] += x[lane] * y[lane];
+            sums[lane] += x[lane].into() * y[lane];
         }
     }
     sums.iter().sum::<f32>() + tail
@@ -387,7 +516,7 @@ fn rmsnorm(out: &mut [f32], x: &[f32], gain: &[f32], eps: f32) {
 
 /// Rotary position embedding: turn each pair (2i, 2i+1) by `pos * freqs[i]`.
 fn rotate(x: &mut [f32], pos: usize, freqs: &[f32]) {
-    for (pair, &freq) in x.chunks_exact_mut(2).zip(freqs) {
+    for (pair, &freq) in x.as_chunks_mut::<2>().0.iter_mut().zip(freqs) {
         let (sin, cos) = (pos as f32 * freq).sin_cos();
         let (a, b) = (pair[0], pair[1]);
         pair[0] = a * cos - b * sin;
@@ -819,6 +948,56 @@ mod tests {
             let got = dot(&a, &b) as f64;
             assert!((got - want).abs() <= bound, "length {len}: {got} vs {want}");
         }
+    }
+
+    #[test]
+    fn dot_over_bytes_equals_dot_over_the_same_values_as_f32() {
+        let mut rng = Rng::new(8);
+        for len in 0..=4 * LANES + 3 {
+            let a: Vec<i8> = (0..len)
+                .map(|_| (rng.next_f32() * 255.0 - 127.0) as i8)
+                .collect();
+            let wide: Vec<f32> = a.iter().map(|&v| v as f32).collect();
+            let b: Vec<f32> = (0..len).map(|_| rng.next_f32() - 0.5).collect();
+            assert_eq!(dot(&a, &b), dot(&wide, &b), "length {len}");
+        }
+    }
+
+    #[test]
+    fn quantized_weights_stay_within_half_a_step_of_the_row() {
+        let cols = 9;
+        let mut rng = Rng::new(2);
+        // Rows a thousand times apart in size: a step shared by the whole matrix
+        // would flatten the small ones to zero.
+        let weights: Vec<f32> = (0..4 * cols)
+            .map(|i| (rng.next_f32() - 0.5) * 1000f32.powi(-((i / cols) as i32)))
+            .collect();
+        let mut m = Matrix::new(cols, weights.clone());
+        m.quantize();
+        let mut got = vec![0.0; cols];
+        for (index, row) in weights.chunks(cols).enumerate() {
+            m.row(index, &mut got);
+            let largest = row.iter().fold(0.0f32, |max, v| max.max(v.abs()));
+            for (g, w) in got.iter().zip(row) {
+                let error = (g - w).abs();
+                assert!(error <= largest / 254.0 * 1.0001, "row {index}: {g} vs {w}");
+            }
+        }
+    }
+
+    #[test]
+    fn quantizing_keeps_a_zero_row_and_the_extremes_of_each_row() {
+        let mut m = Matrix::new(3, vec![0.0, 0.0, 0.0, -2.0, 1.0, 2.0]);
+        m.quantize();
+        let Weights::I8 { data, scales } = &m.weights else {
+            panic!("still f32");
+        };
+        assert_eq!(data[..], [0, 0, 0, -127, 64, 127]);
+        assert_eq!(scales[..], [0.0, 2.0 / 127.0]);
+        let mut out = [9.0; 2];
+        m.mul(&mut out, &[1.0, 0.0, 1.0]);
+        assert_eq!(out, [0.0, 0.0]);
+        assert_eq!((m.len(), m.bytes()), (6, 6 + 2 * 4));
     }
 
     #[test]

@@ -421,3 +421,63 @@ fn threaded_scoring_reports_the_earliest_bad_token() {
         );
     }
 }
+
+#[test]
+fn int8_weights_take_a_quarter_of_the_memory_and_keep_the_parameter_count() {
+    let model = load();
+    let (params, bytes) = (model.n_params(), model.weight_bytes());
+    assert_eq!(bytes, 4 * params);
+    let small = model.quantize();
+    assert_eq!(small.n_params(), params);
+    assert!(
+        small.weight_bytes() * 100 < bytes * 27,
+        "{} bytes, down from {bytes}",
+        small.weight_bytes()
+    );
+}
+
+#[test]
+fn int8_logits_stay_close_to_pytorch() {
+    let model = load().quantize();
+    let (ids, expected) = reference();
+    let mut session = model.session();
+    let mut squares = 0.0f64;
+    let mut count = 0;
+    for (&id, want) in ids.iter().zip(&expected) {
+        for (g, w) in session.feed(id).unwrap().iter().zip(want) {
+            squares += ((g - w) as f64).powi(2);
+            count += 1;
+        }
+    }
+    let rms = (squares / count as f64).sqrt();
+    println!("int8 differs from PyTorch by {rms:.4} rms over {count} logits");
+    assert!(rms > 1e-4, "the weights were not quantized");
+    assert!(rms < 0.1, "int8 differs from PyTorch by {rms} rms");
+}
+
+#[test]
+fn int8_scores_text_as_well_as_f32() {
+    let text = b"KING RICHARD III:\nNow is the winter of our discontent\nMade glorious summer by this sun of York;\nAnd all the clouds that lour'd upon our house\nIn the deep bosom of the ocean buried.\n";
+    let model = load();
+    let ids = model.tokenizer.encode(text);
+    let full = score(&model, &ids).unwrap();
+    let small = score(&model.quantize(), &ids).unwrap();
+    assert_eq!(small.tokens, full.tokens);
+    assert!(
+        (small.loss() - full.loss()).abs() < 0.02,
+        "int8 {} nats/token, f32 {}",
+        small.loss(),
+        full.loss()
+    );
+}
+
+#[test]
+fn quantizing_twice_changes_nothing() {
+    let once = load().quantize();
+    let twice = load().quantize().quantize();
+    let (ids, _) = reference();
+    let (mut a, mut b) = (once.session(), twice.session());
+    for &id in &ids {
+        assert_eq!(a.feed(id).unwrap(), b.feed(id).unwrap());
+    }
+}

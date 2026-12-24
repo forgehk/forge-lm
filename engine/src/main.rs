@@ -7,11 +7,13 @@ use std::time::Instant;
 use forgelm::{generate_with, score_with, Model, Window};
 
 const USAGE: &str = "usage:
-  forge-lm info <model.flm>
+  forge-lm info <model.flm> [--int8]
   forge-lm encode <model.flm> <text>
-  forge-lm score <model.flm> <text-file> [--threads N]
+  forge-lm score <model.flm> <text-file> [--threads N] [--int8]
   forge-lm generate <model.flm> [--prompt TEXT] [--tokens N] [--temperature T] [--top-k K] [--seed S]
-                     [--window halve|slide]";
+                     [--window halve|slide] [--int8]
+
+  --int8 keeps the weight matrices in memory as one byte per weight.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -29,12 +31,19 @@ fn run(args: &[String]) -> Result<(), String> {
         [command, path, ..] => (command.as_str(), path),
         _ => return Err(USAGE.into()),
     };
-    let model = Model::load(path).map_err(|err| err.to_string())?;
+    let mut model = Model::load(path).map_err(|err| err.to_string())?;
     let rest = &args[2..];
     match command {
         "info" => {
+            for flag in rest {
+                match flag.as_str() {
+                    "--int8" => model = model.quantize(),
+                    _ => return Err(format!("unknown option {flag}\n{USAGE}")),
+                }
+            }
             let c = &model.config;
             println!("parameters  {}", model.n_params());
+            println!("weights     {} bytes in memory", model.weight_bytes());
             println!(
                 "vocabulary  {} tokens ({} merges)",
                 c.vocab_size,
@@ -62,6 +71,10 @@ fn run(args: &[String]) -> Result<(), String> {
             let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
             let mut flags = rest[1..].iter();
             while let Some(flag) = flags.next() {
+                if flag == "--int8" {
+                    model = model.quantize();
+                    continue;
+                }
                 let value = flags
                     .next()
                     .ok_or_else(|| format!("{flag} needs a value"))?;
@@ -98,6 +111,10 @@ fn run(args: &[String]) -> Result<(), String> {
             let mut window = Window::Halve;
             let mut flags = rest.iter();
             while let Some(flag) = flags.next() {
+                if flag == "--int8" {
+                    model = model.quantize();
+                    continue;
+                }
                 let value = flags
                     .next()
                     .ok_or_else(|| format!("{flag} needs a value"))?;

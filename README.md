@@ -86,7 +86,20 @@ perplexity  22.70
 bits/byte   2.2358
 ```
 
-Read the table honestly: validation loss bottoms out near step 1000 and training loss keeps falling. From there the model is memorizing its megabyte, not generalizing. The released file is the last step, not the best one. Training with `--keep best` exports the weights from the evaluation with the lowest validation loss instead (the step is recorded as `kept_step` in the loss log). A larger corpus is the fix, not more steps. At the best point, 3.00 nats per token is 1.48 nats per byte, about where character-level models of this size land on the same text.
+### One byte per weight
+
+`--int8` on `info`, `score` or `generate` rounds each row of every weight matrix to 255 evenly spaced steps after loading and drops the f32 copy. Over the same held-out split:
+
+| Weights | Memory | Loss | Time |
+|---|---|---|---|
+| f32 | 3,428,864 bytes | 3.1222 nats/token | 1x |
+| int8 | 883,968 bytes | 3.1220 nats/token | about 1.2x |
+
+The loss does not get worse; a difference in the fourth decimal is rounding noise, not an improvement. It is a trade of memory for speed: each byte is widened back to f32 inside the dot product, which costs `score` and `generate` about a fifth more time.
+
+### Where it stops learning
+
+Read the training table honestly: validation loss bottoms out near step 1000 and training loss keeps falling. From there the model is memorizing its megabyte, not generalizing. The released file is the last step, not the best one. Training with `--keep best` exports the weights from the evaluation with the lowest validation loss instead (the step is recorded as `kept_step` in the loss log). A larger corpus is the fix, not more steps. At the best point, 3.00 nats per token is 1.48 nats per byte, about where character-level models of this size land on the same text.
 
 ## Use
 
@@ -98,6 +111,7 @@ cargo run --release -- info ../models/shakespeare.flm
 cargo run --release -- generate ../models/shakespeare.flm --prompt "ROMEO:" --tokens 200 --temperature 0.8 --top-k 40 --seed 1
 cargo run --release -- generate ../models/shakespeare.flm --prompt "ROMEO:" --tokens 300 --window slide
 cargo run --release -- score ../models/shakespeare.flm some.txt --threads 4
+cargo run --release -- generate ../models/shakespeare.flm --prompt "ROMEO:" --int8
 ```
 
 Train your own:
@@ -117,7 +131,7 @@ python -m forgelm.generate runs/shakespeare/model.flm --prompt "ROMEO:"
 
 ```bash
 pytest -q                        # 50 tests: tokenizer, model, trainer, file format, the released model
-cd engine && cargo test --release    # 30 tests: arithmetic, tokenizer, parity with PyTorch, scoring, damaged files
+cd engine && cargo test --release    # 37 tests: arithmetic, tokenizer, parity with PyTorch, scoring, int8 weights, damaged files
 ```
 
 Some of what they check:
@@ -128,6 +142,7 @@ Some of what they check:
 - `--keep best` ends with exactly the weights seen at the lowest validation loss, the first one on a tie.
 - The model file round-trips bit for bit, and truncated, padded or corrupted files are rejected with an error instead of a panic.
 - The dot product counts every element exactly once at every length, and stays within the rounding bound of the same sum in f64.
+- Quantized weights are within half a step of the originals, with the step set per row, and int8 scores a passage within 0.02 nats per token of f32.
 - `score` gives the same loss PyTorch's logits give for the reference prompt, and predicts every token exactly once across context windows.
 - Scoring on any number of threads gives the same total to the last bit as one thread, and reports the earliest bad token.
 - Generation is reproducible from a seed and runs past the context length.
@@ -138,7 +153,7 @@ CI runs the Python suite on 3.10 and 3.12 and the engine on Linux and Windows.
 ## Limits
 
 - The model is tiny and its corpus is one megabyte. It is a complete, working pipeline, not a useful assistant.
-- The engine is plain f32. The dot product keeps eight separate sums so the compiler can use vector registers, which made it two to three times faster than adding in order, but there are no hand-written SIMD kernels, no batching and no quantization. Generation runs on one thread; only `score` uses several, one context window per thread at a time.
+- The engine computes in plain f32. The dot product keeps eight separate sums so the compiler can use vector registers, which made it two to three times faster than adding in order, but there are no hand-written SIMD kernels and no batching. `--int8` quantizes in memory after loading; the `.flm` file is always f32. Generation runs on one thread; only `score` uses several, one context window per thread at a time.
 - When the context fills, the engine by default keeps the second half and re-feeds it from position zero, so it samples differently from PyTorch past 128 tokens. `--window slide` predicts every token from exactly the last 128, as PyTorch's `generate` does (a 260-token greedy run from `First Citizen:` matches PyTorch byte for byte), at about 60 tokens/s instead of 2,800, because every token past the context recomputes the whole window.
 - Training is CPU only as written.
 
